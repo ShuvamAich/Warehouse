@@ -1,0 +1,35 @@
+# Distributed Warehouse System — Task Checklist
+
+## Planning
+- [x] Review previous distributed system implementations
+- [x] Write implementation plan
+- [x] Get user approval on plan
+
+## Core Infrastructure
+- [x] [config.py](file:///C:/Users/SHUVAM/.gemini/antigravity/scratch/distributed-warehouse/config.py) — constants, CLI args
+- [x] [logger.py](file:///C:/Users/SHUVAM/.gemini/antigravity/scratch/distributed-warehouse/logger.py) — structured logging with WebSocket push
+- [x] [transport.py](file:///C:/Users/SHUVAM/.gemini/antigravity/scratch/distributed-warehouse/transport.py) — UDP multicast + TCP socket management
+- [x] [protocol.py](file:///C:/Users/SHUVAM/.gemini/antigravity/scratch/distributed-warehouse/protocol.py) — message types and serialization
+
+## Distributed Systems Core
+- [x] [discovery.py](file:///C:/Users/SHUVAM/.gemini/antigravity/scratch/distributed-warehouse/discovery.py) — multicast node discovery (DISCOVER/ANNOUNCE)
+- [x] [election.py](file:///C:/Users/SHUVAM/.gemini/antigravity/scratch/distributed-warehouse/election.py) — Bully algorithm leader election
+- [x] [vector_clock.py](file:///C:/Users/SHUVAM/.gemini/antigravity/scratch/distributed-warehouse/vector_clock.py) — vector clocks + causal ordering
+- [x] [group_view.py](file:///C:/Users/SHUVAM/.gemini/antigravity/scratch/distributed-warehouse/group_view.py) — group view management with virtual synchrony
+- [x] [heartbeat.py](file:///C:/Users/SHUVAM/.gemini/antigravity/scratch/distributed-warehouse/heartbeat.py) — heartbeat-based fault detection
+- [x] [warehouse.py](file:///C:/Users/SHUVAM/.gemini/antigravity/scratch/distributed-warehouse/warehouse.py) — leader-relayed state replication + inventory CRUD
+
+## Web Frontend
+- [x] [http_server.py](file:///C:/Users/SHUVAM/.gemini/antigravity/scratch/distributed-warehouse/http_server.py) — asyncio HTTP + WebSocket server
+- [x] [public/index.html](file:///C:/Users/SHUVAM/.gemini/antigravity/scratch/distributed-warehouse/public/index.html) — warehouse dashboard UI
+- [x] [public/style.css](file:///C:/Users/SHUVAM/.gemini/antigravity/scratch/distributed-warehouse/public/style.css) — dark theme, glassmorphism, animations
+- [x] [public/app.js](file:///C:/Users/SHUVAM/.gemini/antigravity/scratch/distributed-warehouse/public/app.js) — WebSocket client, log viewer, inventory manager
+
+## Demo & Documentation
+- [x] [demo.bat](file:///C:/Users/SHUVAM/.gemini/antigravity/scratch/distributed-warehouse/demo.bat) — launch 3 warehouse nodes
+- [x] [README.md](file:///C:/Users/SHUVAM/.gemini/antigravity/scratch/distributed-warehouse/README.md) — full documentation + demo walkthrough
+- [x] [requirements.txt](file:///C:/Users/SHUVAM/.gemini/antigravity/scratch/distributed-warehouse/requirements.txt) — dependencies
+
+## Verification
+- [/] Test node startup and basic functionality
+- [ ] Fix any issues found during testing

@@ -1,0 +1,300 @@
+# Distributed Warehouse Management System — Implementation Plan
+
+A **production-grade** distributed warehouse inventory system in Python that demonstrates core distributed systems concepts through a real-world warehouse management domain. Multiple warehouse nodes discover each other, elect a coordinator, replicate inventory state, and handle faults — all with rich, timestamped logging for live demo purposes.
+
+---
+
+## Architecture Overview
+
+```mermaid
+graph TD
+    subgraph "Each Warehouse Node (Python asyncio)"
+        MC["Multicast UDP Socket\n(IGMP group 239.0.0.1:5555)"]
+        TCP["TCP Server\n(per-node assigned port)"]
+        DISC["discovery.py\nDISCOVER / ANNOUNCE"]
+        ELECT["election.py\nBully Algorithm"]
+        VC["vector_clock.py\nCausal Ordering"]
+        GV["group_view.py\nMembership + viewId"]
+        HB["heartbeat.py\n2s interval / 6s timeout"]
+        WH["warehouse.py\nInventory CRUD + Replication"]
+        LOG["logger.py\nStructured + WebSocket push"]
+        HTTP["http_server.py\nServes UI + WebSocket + REST"]
+    end
+    MC --> DISC
+    MC --> ELECT
+    TCP --> WH
+    TCP --> GV
+    HB --> GV
+    HB --> ELECT
+    WH --> VC
+    LOG --> HTTP
+```
+
+| Concern | Design Choice | Rationale |
+|---|---|---|
+| **Discovery** | **UDP Multicast** (IGMP group `239.0.0.1:5555`) — nodes join and send `DISCOVER`; peers reply `ANNOUNCE` | Warehouses can be anywhere on the LAN; multicast avoids hard-coding addresses |
+| **Architecture** | **Hybrid** — multicast P2P discovery + leader-coordinated inventory operations | Discovery is decentralized; inventory writes need coordination for consistency |
+| **Communication** | **UDP multicast** for discovery/heartbeat; **TCP** for reliable inventory operations | Discovery is fire-and-forget; inventory mutations must not be lost |
+| **Ordering** | **Causal ordering** via **Vector Clocks** + **Total ordering** via leader sequence numbers | Causal ordering preserves happens-before relationships; total order gives a single global sequence for inventory ops |
+| **Leader Election** | **Bully algorithm** — highest `node_id` wins | Simple, deterministic, highly visible in demo logs |
+| **Fault Tolerance** | Heartbeat every 2s; 3 missed beats (6s) → node declared dead → re-election + view change | Quick failure detection with enough margin to avoid false positives |
+| **Group View** | Leader broadcasts `VIEW_CHANGE` with monotonic `view_id`; **virtual synchrony** — ops paused during view change | Ensures all nodes agree on membership before processing new operations |
+
+---
+
+## Project Structure
+
+```
+C:\Users\SHUVAM\.gemini\antigravity\scratch\distributed-warehouse\
+├── warehouse_node.py       # Entry point: CLI args, module orchestration
+├── config.py               # Constants, defaults, CLI parsing
+├── transport.py            # UDP multicast + TCP socket management
+├── protocol.py             # Message types enum + serialize/deserialize
+├── discovery.py            # Multicast join/announce, peer registry
+├── election.py             # Bully algorithm with full step logging
+├── vector_clock.py         # Vector clock + causal delivery buffer
+├── group_view.py           # Group view, view_id management
+├── heartbeat.py            # Heartbeat send/detect, failure trigger
+├── warehouse.py            # Inventory CRUD, stock ops, replication
+├── logger.py               # Structured logger, categories, WS push
+├── http_server.py          # asyncio HTTP + WebSocket server
+├── public/
+│   ├── index.html          # Warehouse dashboard UI
+│   ├── style.css           # Dark theme, glassmorphism, animations
+│   └── app.js              # WebSocket client, log viewer, inventory
+├── demo.bat                # Launch 3 warehouse nodes in CMD windows
+├── requirements.txt        # websockets==14.0
+└── README.md               # Full documentation + demo walkthrough
+```
+
+---
+
+## Proposed Changes (All Files are NEW)
+
+### Transport & Protocol Layer
+
+#### [NEW] [config.py](file:///C:/Users/SHUVAM/.gemini/antigravity/scratch/distributed-warehouse/config.py)
+- `MULTICAST_GROUP = "239.0.0.1"`, `MULTICAST_PORT = 5555`
+- `HEARTBEAT_INTERVAL = 2.0`, `HEARTBEAT_TIMEOUT = 6.0`
+- `ELECTION_TIMEOUT = 3.0`, `REANNOUNCE_INTERVAL = 10.0`
+- CLI arg parsing: `--name`, `--http-port`, `--tcp-port`
+- Auto-generated `node_id` (UUID-based integer for Bully comparisons)
+
+#### [NEW] [protocol.py](file:///C:/Users/SHUVAM/.gemini/antigravity/scratch/distributed-warehouse/protocol.py)
+- `MessageType` enum: `DISCOVER`, `ANNOUNCE`, `HEARTBEAT`, `ELECTION`, `ANSWER`, `COORDINATOR`, `VIEW_CHANGE`, `INVENTORY_OP`, `INVENTORY_RELAY`, `INVENTORY_SYNC`, `OP_ACK`
+- `encode(msg_dict) → bytes` and `decode(data) → dict`
+- Each message stamped with `ts`, `sender_id`, `sender_name`
+
+#### [NEW] [transport.py](file:///C:/Users/SHUVAM/.gemini/antigravity/scratch/distributed-warehouse/transport.py)
+- `MulticastTransport` class: join IGMP group, send/receive via `asyncio.DatagramProtocol`
+- `TCPServer` class: asyncio TCP server; accept connections, route by `msg["type"]`
+- `TCPClient` helper: persistent connection pool to peers
+- `send_multicast(msg)`, `send_tcp(peer_id, msg)`, `broadcast_tcp(msg)`
+
+---
+
+### Discovery & Membership
+
+#### [NEW] [discovery.py](file:///C:/Users/SHUVAM/.gemini/antigravity/scratch/distributed-warehouse/discovery.py)
+- On startup: join multicast group, send `DISCOVER{node_id, tcp_port, http_port, name, warehouse_name}`
+- On `DISCOVER` from other: reply `ANNOUNCE{self_info, known_peers[]}`
+- Maintains `peer_registry: dict[node_id, PeerInfo]`
+- Re-announces every 10s for late joiners
+- Logs: `[DISCOVERY] Node 'Warehouse-A' discovered at 192.168.1.5:9001`
+
+#### [NEW] [group_view.py](file:///C:/Users/SHUVAM/.gemini/antigravity/scratch/distributed-warehouse/group_view.py)
+- `GroupView` class: `{view_id: int, members: dict, leader: str}`
+- Leader increments `view_id` on every join/leave
+- `install_view(view)`: atomic; log before/after diff
+- **Virtual synchrony**: inventory operations paused during view change
+- Broadcasts `VIEW_CHANGE{view_id, members, leader}` via TCP
+- Logs: `[VIEW] view_id=4  +joined:[Warehouse-C]  -left:[]  leader=Warehouse-A`
+
+---
+
+### Leader Election
+
+#### [NEW] [election.py](file:///C:/Users/SHUVAM/.gemini/antigravity/scratch/distributed-warehouse/election.py)
+**Full Bully Algorithm with verbose logging:**
+1. `start_election()`: log `[ELECTION] ⚡ Starting election — my_id=0x7F3A`
+2. Send `ELECTION{from: self}` to all peers with higher ID
+3. 3-second `answer_timeout`:
+   - If `ANSWER` received → log `[ELECTION] Got ANSWER from Warehouse-B (id=0x8B2C > mine)`, wait for COORDINATOR
+   - If timeout → log `[ELECTION] No higher node responded — declaring self COORDINATOR`
+   - Broadcast `COORDINATOR{leader: self_id}` to all
+4. On receiving `ELECTION` from lower ID:
+   - Log `[ELECTION] Got ELECTION from Warehouse-C (id=0x5A1D < mine) — sending ANSWER`
+   - Send `ANSWER`, start own election
+5. On receiving `COORDINATOR`:
+   - Log `[ELECTION] 👑 New leader elected: Warehouse-B (id=0x8B2C)`
+
+Every message logged with: `[HH:MM:SS.mmm] [ELECTION] <event> from=<node> to=<node> my_id=<> their_id=<>`
+
+---
+
+### Fault Tolerance
+
+#### [NEW] [heartbeat.py](file:///C:/Users/SHUVAM/.gemini/antigravity/scratch/distributed-warehouse/heartbeat.py)
+- Sends `HEARTBEAT{node_id, ts, view_id}` via UDP multicast every 2s
+- Tracks `last_seen[peer_id]` on receipt
+- Every 1s: scan for peers with `now - last_seen > 6s` → emit `PEER_FAILED`
+- Logs progressive warnings:
+  - `[HEARTBEAT] ⚠ Missed 1 beat from Warehouse-A (4s silence)`
+  - `[HEARTBEAT] ⚠ Missed 2 beats from Warehouse-A (6s silence)`
+  - `[FAULT] 💀 Node Warehouse-A declared DEAD — triggering election`
+
+---
+
+### Ordering & Vector Clocks
+
+#### [NEW] [vector_clock.py](file:///C:/Users/SHUVAM/.gemini/antigravity/scratch/distributed-warehouse/vector_clock.py)
+- `VectorClock` class: `{node_id: int}` counter dictionary
+- `increment(node_id)` — tick own entry on local operation
+- `merge(other_vc)` — element-wise max on receive
+- `can_deliver(msg_vc, sender_id)` — causal delivery check
+- `DeliveryBuffer` — holds ops that can't yet be delivered
+- Logs: `[ORDER] ✓ DELIVERED op seq=7 vc={A:3, B:2, C:1}` or `[ORDER] ⏳ BUFFERED op (waiting for Warehouse-B:2)`
+
+---
+
+### Warehouse Business Logic
+
+#### [NEW] [warehouse.py](file:///C:/Users/SHUVAM/.gemini/antigravity/scratch/distributed-warehouse/warehouse.py)
+- `Warehouse` class: manages in-memory inventory `{item_id: {name, quantity, location, last_updated}}`
+- Operations: `ADD_ITEM`, `REMOVE_ITEM`, `UPDATE_STOCK`, `TRANSFER` (between warehouses)
+- Non-leader: send `INVENTORY_OP{op, data, sender_vc}` to leader via TCP
+- Leader:
+  1. Assign `seq_no` (global monotonic counter)
+  2. Merge sender's VC, increment own
+  3. Relay `INVENTORY_RELAY{op, data, seq_no, vc}` to all peers via TCP
+- On new node join: leader sends full `INVENTORY_SYNC` (current state snapshot)
+- Logs: `[WAREHOUSE] 📦 ADD_ITEM: "Widget-X" qty=100 at Warehouse-A (seq=12)`
+
+---
+
+### Logging & Web Server
+
+#### [NEW] [logger.py](file:///C:/Users/SHUVAM/.gemini/antigravity/scratch/distributed-warehouse/logger.py)
+- Categories: `DISCOVERY`, `ELECTION`, `HEARTBEAT`, `WAREHOUSE`, `VIEW`, `ORDER`, `FAULT`, `SYSTEM`, `REPLICATION`
+- Each entry: `{ts: "HH:MM:SS.mmm", category, node_name, message, data}`
+- Ring buffer (last 2000 entries)
+- `push_to_ui(entry)` — broadcasts JSON to all WebSocket clients
+- Also prints to console with ANSI colors
+
+#### [NEW] [http_server.py](file:///C:/Users/SHUVAM/.gemini/antigravity/scratch/distributed-warehouse/http_server.py)
+- asyncio HTTP serving `public/` directory
+- WebSocket endpoint `/ws` — real-time log push + inventory updates
+- REST endpoints:
+  - `GET /api/status` — peers, leader, view_id, vector clock
+  - `GET /api/inventory` — current inventory state
+  - `POST /api/inventory` — submit inventory operation
+
+---
+
+### Web Frontend
+
+#### [NEW] [public/index.html](file:///C:/Users/SHUVAM/.gemini/antigravity/scratch/distributed-warehouse/public/index.html)
+- **Top bar**: warehouse name, node ID, leader indicator (crown icon), connected peers with status dots
+- **Left panel**: Inventory table (item name, quantity, location, last updated) with action buttons (Add, Remove, Update, Transfer)
+- **Right panel**: Real-time system log (scrolling, color-coded by category, filterable)
+- **Modal**: Add/Edit item form
+- **Footer**: Cluster stats (view_id, total items, active nodes)
+
+#### [NEW] [public/style.css](file:///C:/Users/SHUVAM/.gemini/antigravity/scratch/distributed-warehouse/public/style.css)
+- Dark background (`#0a0a0f`), glassmorphism panels with subtle borders
+- Inter font from Google Fonts
+- Log category color pills: ELECTION=red, HEARTBEAT=green, ORDER=purple, WAREHOUSE=blue, FAULT=orange, VIEW=cyan
+- Animated peer connect/disconnect pulses
+- Smooth table row transitions for inventory updates
+- Responsive split layout
+
+#### [NEW] [public/app.js](file:///C:/Users/SHUVAM/.gemini/antigravity/scratch/distributed-warehouse/public/app.js)
+- WebSocket reconnect loop with exponential backoff
+- Inventory table rendering with real-time updates
+- Log panel with category filter toggles
+- Add/Edit/Remove item forms
+- Peer status bar with leader crown indicator
+- Transfer item modal (select destination warehouse)
+
+---
+
+### Demo & Documentation
+
+#### [NEW] [demo.bat](file:///C:/Users/SHUVAM/.gemini/antigravity/scratch/distributed-warehouse/demo.bat)
+```batch
+@echo off
+echo Starting Distributed Warehouse System Demo...
+echo.
+start "Warehouse-Alpha" cmd /k python warehouse_node.py --name Alpha --http-port 8001 --tcp-port 9001
+timeout /t 2 >nul
+start "Warehouse-Beta" cmd /k python warehouse_node.py --name Beta --http-port 8002 --tcp-port 9002
+timeout /t 2 >nul
+start "Warehouse-Gamma" cmd /k python warehouse_node.py --name Gamma --http-port 8003 --tcp-port 9003
+echo.
+echo Nodes started! Open your browser to:
+echo   http://localhost:8001  (Warehouse-Alpha)
+echo   http://localhost:8002  (Warehouse-Beta)
+echo   http://localhost:8003  (Warehouse-Gamma)
+```
+
+#### [NEW] [README.md](file:///C:/Users/SHUVAM/.gemini/antigravity/scratch/distributed-warehouse/README.md)
+Full documentation including: architecture diagram, feature descriptions, setup instructions, demo walkthrough, and troubleshooting.
+
+#### [NEW] [requirements.txt](file:///C:/Users/SHUVAM/.gemini/antigravity/scratch/distributed-warehouse/requirements.txt)
+```
+websockets==14.0
+```
+
+---
+
+## Verification Plan
+
+### Automated (Terminal + Browser)
+
+Run from `C:\Users\SHUVAM\.gemini\antigravity\scratch\distributed-warehouse\`:
+
+```powershell
+pip install websockets==14.0
+# Terminal 1:
+python warehouse_node.py --name Alpha --http-port 8001 --tcp-port 9001
+# Terminal 2:
+python warehouse_node.py --name Beta --http-port 8002 --tcp-port 9002
+# Terminal 3:
+python warehouse_node.py --name Gamma --http-port 8003 --tcp-port 9003
+```
+
+Or run `demo.bat` to open all 3 in separate CMD windows.
+
+**Test 1 — Dynamic Discovery:**
+- Start Alpha alone → console shows `[DISCOVERY] No peers yet — waiting for other warehouses`
+- Start Beta → both consoles show `[DISCOVERY] Warehouse-Beta discovered` / `Warehouse-Alpha discovered`
+- Start Gamma → all three show mutual discovery logs with timestamps
+- Open `http://localhost:8001` → log panel confirms all nodes visible
+
+**Test 2 — Bully Election:**
+- On startup the node with highest `node_id` wins
+- Console logs show full election flow: `ELECTION` messages, `ANSWER` or timeout, `COORDINATOR` broadcast
+- Browser UI shows crown icon on the leader node in the peer status bar
+
+**Test 3 — Inventory Operations + Causal Ordering:**
+- In browser at `:8001`, add item "Widget-X" qty=100
+- All three browser dashboards update with the item
+- Log panel shows: `[WAREHOUSE] ADD_ITEM` → `[ORDER] DELIVERED seq=1 vc={...}`
+- Update stock from `:8002` → verify causal ordering in logs
+
+**Test 4 — Fault Tolerance + Re-election:**
+- Kill the leader node (Ctrl+C on its terminal window)
+- Remaining nodes log: `[HEARTBEAT] Missed 1/2/3 beats from <leader>`
+- Then: `[FAULT] Node <leader> declared DEAD → triggering election`
+- Full election cycle visible in logs; new leader emerges
+- Inventory operations continue working through new leader
+
+**Test 5 — Group View Changes:**
+- On every join/leave: `[VIEW] view_id=N +joined:[...] -left:[...] leader=X`
+- Browser UI peer status bar updates in real-time
+
+**Test 6 — Node Rejoin:**
+- Restart the killed node → verify re-discovery, `INVENTORY_SYNC` (state snapshot received), and updated group view
+
+### Manual Verification (Demo Script)
+The user can walk through the demo.bat flow and visually confirm all log output in both the terminal (ANSI-colored) and browser (WebSocket-pushed) match expected behavior for each distributed systems concept.
